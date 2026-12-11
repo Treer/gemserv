@@ -1,3 +1,6 @@
+my unofficial github copy of https://git.sr.ht/~int80h/gemserv, with some vibe-coded security hardening
+
+---
 # Gemserv
 
 A gemini server written in rust.
