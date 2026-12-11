@@ -1,11 +1,18 @@
 use sha2::Digest;
-use url::form_urlencoded;
 
+// SECURITY: plain percent-decoding of a URL path. The previous implementation
+// used application/x-www-form-urlencoded parsing, which silently dropped '='
+// and '&' and turned '+' into ' ', so e.g. "/.=./" decoded to "/../" and
+// slipped past the literal ".." filter on the raw request.
 pub fn url_decode(url: &[u8]) -> String {
-    let decoded: String = form_urlencoded::parse(url)
-        .map(|(key, val)| [key, val].concat())
-        .collect();
-    decoded
+    percent_encoding::percent_decode(url)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+// True if the decoded path contains a ".." component (after splitting on '/').
+pub fn has_parent_component(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "..")
 }
 
 pub fn fingerhex(x509: &[u8]) -> String {

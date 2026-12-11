@@ -86,19 +86,43 @@ impl Server {
                         _ = shutdown.changed() => {
                             break
                         }
-                        Ok((stream, peer_addr)) = listen.accept() => {
-                        let local_addr = stream.local_addr().unwrap();
+                        // SECURITY: match on the full Result. With the previous
+                        // `Ok(..) = listen.accept()` pattern, a single accept()
+                        // error (e.g. EMFILE when file descriptors run out)
+                        // disabled this branch for the rest of the select!, so
+                        // the listener silently stopped accepting until SIGHUP.
+                        res = listen.accept() => {
+                        let (stream, peer_addr) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                log::error!("accept error: {}", e);
+                                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        };
+                        let local_addr = match stream.local_addr() {
+                            Ok(a) => a,
+                            Err(_) => continue,
+                        };
                         let acceptor = acceptor.clone();
                         let cmap = cmap.clone();
                         let mut handler = handler;
 
                         tokio::spawn(async move {
-                            let mut stream = match acceptor.accept(stream).await {
-                                Ok(s) => s,
-                                Err(e) => {
+                            // SECURITY: bound the TLS handshake so idle/slow
+                            // clients can't hold sockets open indefinitely.
+                            let mut stream = match tokio::time::timeout(
+                                tokio::time::Duration::from_secs(10),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(e)) => {
                                     log::error!("Error: {}", e);
                                     return Ok(());
                                 }
+                                Err(_) => return Ok(()),
                             };
                             let (_, sni) = TlsStream::get_mut(&mut stream);
                             let sni = match sni.sni_hostname() {
@@ -148,7 +172,7 @@ async fn get_request(mut con: conn::Connection) -> Result<(conn::Connection, url
     )
     .await
     {
-        Ok(result) => result.unwrap(),
+        Ok(result) => result?,
         Err(e) => {
             logger::logger(con.peer_addr, Status::BadRequest, "");
             con.send_status(Status::BadRequest, None)
@@ -210,6 +234,7 @@ async fn get_request(mut con: conn::Connection) -> Result<(conn::Connection, url
             con.send_status(Status::ProxyRequestRefused, None)
                 .await
                 .map_err(|e| e.to_string())?;
+            return Err(Box::new(GemError("Wrong port".into())));
         }
     }
     if url.scheme() != "gemini" {

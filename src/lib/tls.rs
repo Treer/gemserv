@@ -3,10 +3,11 @@ use std::io::{self, BufReader};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ring::signature;
 use rustls::client::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier, ServerName};
-use rustls::internal::msgs::enums::SignatureScheme;
 use rustls::internal::msgs::handshake::DigitallySignedStruct;
 use rustls::internal::msgs::handshake::DistinguishedNames;
+use rustls::SignatureScheme;
 use rustls::server::{ClientCertVerified, ClientCertVerifier, ResolvesServerCertUsingSni};
 use rustls::sign::{self, CertifiedKey};
 use rustls::{Certificate, Error, PrivateKey};
@@ -81,27 +82,88 @@ impl ClientCertVerifier for GeminiClientAuth {
         Some(false)
     }
 
+    // SECURITY: these used to return success unconditionally, so a client never
+    // had to prove it holds the private key for the certificate it presented.
+    // Anyone could replay another user's (public) certificate and impersonate
+    // them via TLS_CLIENT_HASH / REMOTE_USER in CGI and SCGI apps.
+    //
+    // We verify the CertificateVerify signature ourselves rather than using
+    // rustls' defaults, because those go through webpki's strict certificate
+    // parser, which rejects valid self-signed Gemini client certs (X.509 v1,
+    // or v3 with no extensions). No CA chain, hostname or expiry is checked:
+    // Gemini client certs are self-signed by design.
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &Certificate,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_client_signature(message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &Certificate,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_client_signature(message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         tokio_rustls::rustls::client::WebPkiVerifier::verification_schemes()
     }
+}
+
+// Proof-of-possession check for a self-signed client certificate: the handshake
+// signature must verify against the public key inside the certificate.
+fn verify_client_signature(
+    message: &[u8],
+    cert: &Certificate,
+    dss: &DigitallySignedStruct,
+    tls13: bool,
+) -> Result<HandshakeSignatureValid, Error> {
+    let (_, x509) = x509_parser::parse_x509_certificate(&cert.0)
+        .map_err(|_| Error::InvalidCertificateEncoding)?;
+    let public_key = x509.public_key().subject_public_key.data;
+
+    type Alg = &'static dyn signature::VerificationAlgorithm;
+    // In TLS 1.2 an ECDSA scheme names only the hash, so the key may be on
+    // either curve; in TLS 1.3 the scheme also fixes the curve. Trying an
+    // algorithm whose curve doesn't match the key simply fails to verify.
+    let algs: Vec<Alg> = match dss.scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 if tls13 => vec![&signature::ECDSA_P256_SHA256_ASN1],
+        SignatureScheme::ECDSA_NISTP384_SHA384 if tls13 => vec![&signature::ECDSA_P384_SHA384_ASN1],
+        SignatureScheme::ECDSA_NISTP256_SHA256 => vec![
+            &signature::ECDSA_P256_SHA256_ASN1,
+            &signature::ECDSA_P384_SHA256_ASN1,
+        ],
+        SignatureScheme::ECDSA_NISTP384_SHA384 => vec![
+            &signature::ECDSA_P384_SHA384_ASN1,
+            &signature::ECDSA_P256_SHA384_ASN1,
+        ],
+        SignatureScheme::ED25519 => vec![&signature::ED25519],
+        SignatureScheme::RSA_PSS_SHA256 => vec![&signature::RSA_PSS_2048_8192_SHA256],
+        SignatureScheme::RSA_PSS_SHA384 => vec![&signature::RSA_PSS_2048_8192_SHA384],
+        SignatureScheme::RSA_PSS_SHA512 => vec![&signature::RSA_PSS_2048_8192_SHA512],
+        // PKCS#1 v1.5 signatures are not allowed in TLS 1.3 handshakes.
+        SignatureScheme::RSA_PKCS1_SHA256 if !tls13 => vec![&signature::RSA_PKCS1_2048_8192_SHA256],
+        SignatureScheme::RSA_PKCS1_SHA384 if !tls13 => vec![&signature::RSA_PKCS1_2048_8192_SHA384],
+        SignatureScheme::RSA_PKCS1_SHA512 if !tls13 => vec![&signature::RSA_PKCS1_2048_8192_SHA512],
+        _ => return Err(Error::InvalidCertificateSignatureType),
+    };
+
+    #[allow(deprecated)]
+    let sig = &dss.sig.0;
+    for alg in algs.iter() {
+        if signature::UnparsedPublicKey::new(*alg, public_key)
+            .verify(message, sig)
+            .is_ok()
+        {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+    }
+    Err(Error::InvalidCertificateSignature)
 }
 
 pub struct GeminiServerAuth;

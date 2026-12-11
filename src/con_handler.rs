@@ -16,6 +16,39 @@ use crate::util;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+// SECURITY: single place that decides whether a filesystem path may be served
+// or executed. The path is canonicalized (symlinks and ".." resolved) and must
+// land inside the vhost's root dir, or, when usrdir is enabled, inside some
+// user's ~/public_gemini directory itself (not a sibling such as
+// ~/public_gemini_backup). Returns false if the path doesn't exist.
+fn path_allowed(path: &Path, srv: &crate::config::ServerCfg) -> bool {
+    let p = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let root = match Path::new(&srv.server.dir).canonicalize() {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if p.starts_with(&root) {
+        return true;
+    }
+    if srv.server.usrdir.unwrap_or(false) {
+        #[cfg(target_os = "macos")]
+        lazy_static! {
+            static ref RE: Regex = Regex::new(r"^/Users/[^/]+/public_gemini(/|$)").unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        lazy_static! {
+            static ref RE: Regex = Regex::new(r"^/home/[^/]+/public_gemini(/|$)").unwrap();
+        }
+        if let Some(s) = p.to_str() {
+            return RE.is_match(s);
+        }
+    }
+    false
+}
+
 
 fn get_mime(path: &Path) -> String {
     let mut mime = "text/gemini".to_string();
@@ -126,13 +159,32 @@ async fn handle_cgi(
         }
         let script_name = format!("/{}", segments.collect::<Vec<_>>().join("/"));
 
+        // SECURITY: never execute anything that resolves outside the allowed roots.
+        if !path_allowed(&path, &con.srv) {
+            return Ok(false);
+        }
+
         let meta = tokio::fs::metadata(&path).await?;
         let perm = meta.permissions();
+        if !meta.is_file() {
+            return Ok(false);
+        }
+
+        // SECURITY: compare canonical paths so "cgi-bin/<something>/.." tricks or
+        // symlinks can't satisfy the cgipath restriction lexically.
+        let path = match path.canonicalize() {
+            Ok(p) => p,
+            Err(_) => return Ok(false),
+        };
 
         match &con.srv.server.cgipath {
             Some(c) => {
-                if path.starts_with(c) {
-                    if perm.mode() & 0o0111 == 0o0111 {
+                let c = match Path::new(c).canonicalize() {
+                    Ok(c) => c,
+                    Err(_) => return Ok(false),
+                };
+                if path.starts_with(&c) {
+                    if meta.is_file() && perm.mode() & 0o0111 == 0o0111 {
                         cgi::cgi(con, path, url, script_name, path_info).await?;
                         return Ok(true);
                     } else {
@@ -222,6 +274,15 @@ pub async fn handle_connection(mut con: conn::Connection, url: url::Url) -> Resu
         None => {}
     }
 
+    // SECURITY: reject any ".." path component that only appears after
+    // percent-decoding (e.g. "%2e%2e%2f"). The raw-request ".." check in
+    // server.rs can't see these.
+    if util::has_parent_component(&util::url_decode(url.path().as_bytes())) {
+        logger::logger(con.peer_addr, Status::BadRequest, url.as_str());
+        con.send_status(Status::BadRequest, None).await?;
+        return Ok(());
+    }
+
     let mut path = PathBuf::new();
 
     if url.path().starts_with("/~") && con.srv.server.usrdir.unwrap_or(false) {
@@ -250,37 +311,6 @@ pub async fn handle_connection(mut con: conn::Connection, url: url::Url) -> Resu
         }
     }
 
-    match path.canonicalize() {
-        Ok(p) => {
-            if !p.starts_with(&con.srv.server.dir) {
-                if con.srv.server.usrdir.unwrap_or(false) {
-                    #[cfg(target_os = "macos")]
-                    lazy_static! {
-                        static ref RE: Regex = Regex::new(r"^/Users/([^/]*)/public_gemini(.*)").unwrap();
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    lazy_static! {
-                        static ref RE: Regex = Regex::new(r"^/home/([^/]*)/public_gemini(.*)").unwrap();
-                    }
-                    if !RE.is_match(p.to_str().unwrap()) {
-                        logger::logger(con.peer_addr, Status::NotFound, url.as_str());
-                        con.send_status(Status::NotFound, None).await?;
-                        return Ok(());
-                    }
-                } else {
-                    logger::logger(con.peer_addr, Status::NotFound, url.as_str());
-                    con.send_status(Status::NotFound, None).await?;
-                    return Ok(());
-                }
-            }
-        },
-        Err(_) => {
-            logger::logger(con.peer_addr, Status::NotFound, url.as_str());
-            con.send_status(Status::NotFound, None).await?;
-            return Ok(());
-        },
-    }
-
     if !path.exists() {
         // See if it's a subpath of a CGI script before returning NotFound
         #[cfg(feature = "cgi")]
@@ -288,6 +318,12 @@ pub async fn handle_connection(mut con: conn::Connection, url: url::Url) -> Resu
             return Ok(());
         }
 
+        logger::logger(con.peer_addr, Status::NotFound, url.as_str());
+        con.send_status(Status::NotFound, None).await?;
+        return Ok(());
+    }
+
+    if !path_allowed(&path, &con.srv) {
         logger::logger(con.peer_addr, Status::NotFound, url.as_str());
         con.send_status(Status::NotFound, None).await?;
         return Ok(());
@@ -320,6 +356,14 @@ pub async fn handle_connection(mut con: conn::Connection, url: url::Url) -> Resu
                 perm = meta.permissions();
             }
         }
+    }
+
+    // SECURITY: re-check after index resolution. The index file may be a
+    // symlink pointing outside the served directory.
+    if !path_allowed(&path, &con.srv) {
+        logger::logger(con.peer_addr, Status::NotFound, url.as_str());
+        con.send_status(Status::NotFound, None).await?;
+        return Ok(());
     }
 
     #[cfg(feature = "cgi")]
